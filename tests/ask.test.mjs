@@ -5,7 +5,7 @@ import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { REPO, shopApp, run, cleanup } from './helpers.mjs';
 
 const FAKE = path.join(REPO, 'tests', 'fixtures', 'fake-cli');
@@ -13,10 +13,10 @@ let root;
 const servers = [];
 
 /** Starts the map's server with these environment overrides; returns { base, token, page, log }. */
-async function serve(env) {
+async function serve(env, args = []) {
   const log = path.join(root, `fake-${servers.length}.log`);
   const port = 20000 + Math.floor(Math.random() * 20000);
-  const server = spawn(process.execPath, [path.join(root, 'floorplan', 'serve.mjs'), '--port', String(port), '--no-open'], {
+  const server = spawn(process.execPath, [path.join(root, 'floorplan', 'serve.mjs'), ...args, '--port', String(port), '--no-open'], {
     cwd: root, env: { ...process.env, FLOORPLAN_NO_PROMPTS: '1', FLOORPLAN_ENGINE: '', FAKE_LOG: log, ...env }, stdio: ['ignore', 'pipe', 'pipe'],
   });
   servers.push(server);
@@ -45,6 +45,77 @@ after(async () => {
   await Promise.all(servers.filter((s) => s.exitCode === null).map((s) => new Promise((resolve) => { s.once('exit', resolve); s.kill(); })));
   cleanup(root);
 });
+
+
+test('with only OMP installed, Ask parses JSONL and uses a read-only ephemeral run', async () => {
+  const s = await serve({
+    FLOORPLAN_CLAUDE: path.join(root, 'no-such-cli'),
+    FLOORPLAN_CODEX: path.join(root, 'no-such-cli'),
+    FLOORPLAN_OMP: path.join(FAKE, 'fake-omp.mjs'),
+    OMPCODE: '1', PI_SESSION_ID: 'outer-session', PI_SESSION_FILE: '/tmp/outer.jsonl',
+    PI_TOOL_CALL_ID: 'outer-tool', PI_TERMINAL_OWNER_PID: '123',
+  });
+  assert.equal(s.page.engine, 'omp');
+  assert.equal(s.page.cli, true);
+
+  const [answer] = pick(await ask(s, 'How do refunds work?'), 'answer');
+  assert.equal(answer.title, 'Refunds');
+  assert.equal(answer.answer, 'Refunds go through [[f:shop-api/routes/orders.js]].');
+  assert.deepEqual(answer.items.map((i) => i.id), ['f:shop-api/routes/orders.js']);
+  assert.match(answer.session, /^[0-9a-f]{16}$/);
+
+  const [call] = s.calls();
+  const flag = (name) => call.args[call.args.indexOf(name) + 1];
+  assert.ok(call.args.includes('-p'));
+  assert.ok(call.args.includes('--mode=json'));
+  assert.ok(call.args.includes('--no-session'));
+  assert.equal(flag('--tools'), 'read,grep,glob');
+  assert.equal(flag('--approval-mode'), 'always-ask');
+  for (const arg of ['--no-context-files', '--no-skills', '--no-rules', '--no-extensions']) assert.ok(call.args.includes(arg));
+  assert.equal(fs.realpathSync(flag('--cwd')), fs.realpathSync(root));
+  assert.match(call.input, /How do refunds work\?/);
+  assert.match(call.input, /node floorplan\/query\.mjs/);
+  assert.deepEqual(call.env, {});
+});
+
+test('the omp CLI flags select OMP directly and OMP follow-ups carry prior turns', async () => {
+  const s = await serve({
+    FLOORPLAN_CLAUDE: path.join(root, 'no-such-cli'),
+    FLOORPLAN_CODEX: path.join(root, 'no-such-cli'),
+  }, ['--engine', 'omp', '--omp', path.join(FAKE, 'fake-omp.mjs')]);
+  assert.equal(s.page.engine, 'omp');
+  const [first] = pick(await ask(s, 'How do refunds work?'), 'answer');
+  const [second] = pick(await ask(s, 'Who can ask for one?', first.session), 'answer');
+  assert.equal(second.session, first.session);
+  const calls = s.calls();
+  assert.match(calls[1].input, /Earlier in this conversation:\nQ: How do refunds work\?/);
+  assert.match(calls[1].input, /A: Refunds go through/);
+});
+
+test('an OMP run that cannot reach a model reports failure rather than an empty answer', async () => {
+  const s = await serve({
+    FLOORPLAN_CLAUDE: path.join(root, 'no-such-cli'),
+    FLOORPLAN_CODEX: path.join(root, 'no-such-cli'),
+    FLOORPLAN_OMP: path.join(FAKE, 'fake-omp.mjs'),
+  });
+  const [failure] = pick(await ask(s, 'SIGNED-OUT question'), 'failure');
+  assert.equal(failure.code, 'cli_error');
+  assert.equal(pick(await ask(s, 'SIGNED-OUT again'), 'answer').length, 0);
+});
+test('open.mjs forwards OMP engine and binary options to the map server', () => {
+  const project = shopApp();
+  const port = 41000 + Math.floor(Math.random() * 10000);
+  try {
+    run('scan.mjs', project);
+    run('build.mjs', project, '--no-claude-md', '--agent', 'omp');
+    const output = run('open.mjs', project, '--no-open', '--port', String(port), '--engine', 'omp', '--omp', path.join(FAKE, 'fake-omp.mjs'));
+    assert.match(output, /ASK  works: questions run through omp \(omp 19\.4\.1-test\)/);
+  } finally {
+    try { execFileSync(process.execPath, [path.join(project, 'floorplan', 'serve.mjs'), '--stop'], { stdio: 'ignore' }); } catch {}
+    cleanup(project);
+  }
+});
+
 
 test('with only Codex installed, questions run through Codex, read-only and out of its history', async () => {
   const s = await serve({ FLOORPLAN_CLAUDE: path.join(root, 'no-such-cli'), FLOORPLAN_CODEX: path.join(FAKE, 'fake-codex.mjs') });

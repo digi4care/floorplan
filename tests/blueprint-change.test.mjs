@@ -10,6 +10,7 @@ import { REPO, makeProject, shopApp, run, readGraph, readJson, writeJson, routeK
 
 const FIXTURE = path.join(REPO, 'tests', 'fixtures', 'blueprint');
 const FAKE = path.join(REPO, 'tests', 'fixtures', 'fake-cli', 'fake-claude.mjs');
+const FAKE_OMP = path.join(REPO, 'tests', 'fixtures', 'fake-cli', 'fake-omp.mjs');
 const servers = [], roots = [];
 after(async () => {
   await Promise.all(servers.filter((s) => s.exitCode === null).map((s) => new Promise((resolve) => { s.once('exit', resolve); s.kill(); })));
@@ -17,20 +18,26 @@ after(async () => {
 });
 
 /** The sample blueprint, drawn, with its map server answering through the stand-in agent's `replies`. */
-async function served(replies, root) {
+async function served(replies, root, engine = 'claude') {
   if (!root) {
     root = makeProject({});
     fs.cpSync(FIXTURE, root, { recursive: true });
     run('plan.mjs', root);
-    run('build.mjs', root, '--no-claude-md', '--agent', 'claude');
+    run('build.mjs', root, '--no-claude-md', '--agent', engine);
   }
   roots.push(root);
   const changes = path.join(root, 'replies.json');
   writeJson(changes, replies);
   const log = path.join(root, 'fake.log');
   const port = 20000 + Math.floor(Math.random() * 20000);
+  const omp = engine === 'omp';
   const server = spawn(process.execPath, [path.join(root, 'floorplan', 'serve.mjs'), '--port', String(port), '--no-open'], {
-    cwd: root, env: { ...process.env, FLOORPLAN_NO_PROMPTS: '1', FLOORPLAN_ENGINE: '', FLOORPLAN_CLAUDE: FAKE, FAKE_LOG: log, FAKE_CHANGES: changes }, stdio: ['ignore', 'pipe', 'pipe'],
+    cwd: root, env: {
+      ...process.env, FLOORPLAN_NO_PROMPTS: '1', FLOORPLAN_ENGINE: omp ? 'omp' : '',
+      FLOORPLAN_CLAUDE: omp ? path.join(root, 'no-such-claude') : FAKE,
+      FLOORPLAN_CODEX: path.join(root, 'no-such-codex'), FLOORPLAN_OMP: omp ? FAKE_OMP : '',
+      FAKE_LOG: log, FAKE_CHANGES: changes,
+    }, stdio: ['ignore', 'pipe', 'pipe'],
   });
   servers.push(server);
   const base = await new Promise((resolve, reject) => {
@@ -41,10 +48,10 @@ async function served(replies, root) {
   });
   const page = JSON.parse(/window\.FLOORPLAN_SERVER=(\{.*?\});/.exec(await (await fetch(base + '/')).text())[1]);
   const token = page.token;
-  // the stand-in is Claude Code, which holds its answers to a schema, so the map offers Change
   assert.equal(page.change, true);
   const post = (p, body) => fetch(base + p, { method: 'POST', headers: { 'content-type': 'application/json', 'x-floorplan-token': token }, body: JSON.stringify(body || {}) });
   return {
+    page,
     root,
     async change(question) {
       const text = await (await post('/api/ask', { question, mode: 'change' })).text();
@@ -55,6 +62,22 @@ async function served(replies, root) {
   };
 }
 const pick = (events, name) => events.filter((e) => e.event === name).map((e) => e.data);
+const planFiles = ['plan.json', 'architecture.json', 'recent-work.json'];
+function snapshotPlan(root) {
+  const files = new Map(planFiles.map((name) => {
+    const file = path.join(root, 'floorplan', name);
+    return [name, fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : null];
+  }));
+  return { files, graph: fs.readFileSync(path.join(root, 'floorplan', 'graph.json'), 'utf8') };
+}
+function assertPlanUnchanged(root, before) {
+  for (const [name, original] of before.files) {
+    const file = path.join(root, 'floorplan', name);
+    assert.equal(fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : null, original, name);
+  }
+  assert.equal(fs.readFileSync(path.join(root, 'floorplan', 'graph.json'), 'utf8'), before.graph, 'graph.json');
+}
+
 
 /** The sample plan with refunds added: a new endpoint file, its endpoint, and the "My walks" page calling it. */
 function withRefunds(change = (p) => p) {
@@ -107,6 +130,105 @@ test('a change is checked, saved and drawn, with what changed highlighted', asyn
   assert.ok(!routeKeys(readGraph(s.root)).includes('POST /api/refunds'));
   assert.deepEqual(await s.undo(), { ok: false, error: 'Nothing to undo.' });
 });
+test('OMP exposes blueprint Change and applies a valid response after local checks', async () => {
+  const s = await served([withRefunds()], undefined, 'omp');
+  assert.equal(s.page.engine, 'omp');
+  const events = await s.change('also plan out refunds');
+  assert.deepEqual(pick(events, 'failure'), []);
+  assert.equal(pick(events, 'answer')[0].title, 'Planned out refunds');
+  assert.ok(routeKeys(readGraph(s.root)).includes('POST /api/refunds'));
+  const [call] = s.calls();
+  assert.ok(call.args.includes('--no-session'));
+  assert.ok(!call.args.some((arg) => /(?:json|output)-schema/.test(arg)), 'OMP does not claim schema-enforced output');
+  assert.match(call.input, /Reply with JSON only/);
+});
+test('OMP rejects malformed change items and saves nothing after its bounded retry', async () => {
+  const malformed = {
+    ...withRefunds(),
+    changes: [{ ref: 'POST /api/refunds', change: 'added', note: 'Adds a refund endpoint.' }],
+  };
+  const s = await served([malformed], undefined, 'omp');
+  const files = ['plan.json', 'architecture.json', 'recent-work.json'];
+  const before = new Map(files.map((file) => {
+    const full = path.join(s.root, 'floorplan', file);
+    return [file, fs.existsSync(full) ? fs.readFileSync(full, 'utf8') : null];
+  }));
+  const graphBefore = fs.readFileSync(path.join(s.root, 'floorplan', 'graph.json'), 'utf8');
+  const events = await s.change('also plan out refunds');
+  const [failure] = pick(events, 'failure');
+  assert.equal(failure.code, 'change_invalid');
+  assert.match(failure.message, /changes\[0\]\.change must be "new" or "changed"/);
+  assert.equal(s.calls().length, 2);
+  assert.match(s.calls()[1].input, /changes\[0\]\.change must be "new" or "changed"/);
+  for (const [file, original] of before) {
+    const full = path.join(s.root, 'floorplan', file);
+    assert.equal(fs.existsSync(full) ? fs.readFileSync(full, 'utf8') : null, original, file);
+  }
+  assert.equal(fs.readFileSync(path.join(s.root, 'floorplan', 'graph.json'), 'utf8'), graphBefore);
+});
+test('OMP retries malformed outer assistant JSON with a plan diagnostic', async () => {
+  const s = await served(['{"title":', withRefunds()], undefined, 'omp');
+  const events = await s.change('also plan out refunds');
+  assert.equal(pick(events, 'answer')[0].title, 'Planned out refunds');
+  assert.equal(s.calls().length, 2);
+  assert.match(s.calls()[1].input, /unexpected response field "answer"/);
+  assert.match(s.calls()[1].input, /"plan" must be a non-empty string/);
+});
+
+test('OMP retries malformed plan JSON with a concrete diagnostic', async () => {
+  const malformed = { ...withRefunds(), plan: '{"files":' };
+  const s = await served([malformed, withRefunds()], undefined, 'omp');
+  const events = await s.change('also plan out refunds');
+  assert.equal(pick(events, 'answer')[0].title, 'Planned out refunds');
+  assert.equal(s.calls().length, 2);
+  assert.match(s.calls()[1].input, /plan isn't a complete JSON object/);
+});
+
+test('OMP retries malformed architecture JSON with a concrete diagnostic', async () => {
+  const malformed = { ...withRefunds(), architecture: '{"nodes":' };
+  const s = await served([malformed, withRefunds()], undefined, 'omp');
+  const events = await s.change('also plan out refunds');
+  assert.equal(pick(events, 'answer')[0].title, 'Planned out refunds');
+  assert.equal(s.calls().length, 2);
+  assert.match(s.calls()[1].input, /architecture isn't a complete JSON object/);
+});
+test('OMP retries build-check failures with the missing architecture path', async () => {
+  const stray = withRefunds((plan) => {
+    plan.files.push({ path: 'admin/app/page.tsx', name: 'Admin home', description: 'Our own admin page.' });
+  });
+  const baseArchitecture = readJson(path.join(FIXTURE, 'floorplan', 'architecture.json'));
+  const fixed = {
+    ...stray,
+    architecture: JSON.stringify({
+      ...baseArchitecture,
+      nodes: [...baseArchitecture.nodes, { id: 'admin', label: 'Admin page', kind: 'ui', summary: 'Our own admin page.', paths: ['admin/**'] }],
+    }),
+  };
+  const s = await served([stray, fixed], undefined, 'omp');
+  const events = await s.change('add an admin page');
+  assert.equal(pick(events, 'answer').length, 1);
+  assert.equal(s.calls().length, 2);
+  assert.match(s.calls()[1].input, /1 planned file\(s\) fall under no node's paths/);
+  assert.equal(readGraph(s.root).files.filter((file) => file.n === 'unassigned').length, 0);
+});
+
+
+test('OMP gives Floorplan validation diagnostics and preserves every map file after retry failure', async () => {
+  const broken = withRefunds((p) => { p.endpoints.at(-1).file = 'api/src/routes/refund.ts'; });
+  const s = await served([broken, broken], undefined, 'omp');
+  const before = snapshotPlan(s.root);
+  assert.equal(before.files.get('recent-work.json'), null, 'recent-work.json starts absent');
+  const events = await s.change('also plan out refunds');
+  const [failure] = pick(events, 'failure');
+  assert.equal(failure.code, 'change_invalid');
+  assert.match(failure.message, /refund\.ts" is not one of the planned files/);
+  assert.equal(s.calls().length, 2, 'the retry is bounded');
+  assert.match(s.calls()[1].input, /Your updated plan didn't pass the checks/);
+  assert.match(s.calls()[1].input, /refund\.ts" is not one of the planned files/);
+  assertPlanUnchanged(s.root, before);
+});
+
+
 
 test('a plan that fails the checks goes back to the agent once, with the problems', async () => {
   const broken = withRefunds((p) => { p.endpoints.at(-1).file = 'api/src/routes/refund.ts'; });

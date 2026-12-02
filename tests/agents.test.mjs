@@ -7,6 +7,14 @@ import path from 'node:path';
 import { lib, shopApp, run, readGraph, readJson, cleanup } from './helpers.mjs';
 
 const { detectAgent, cliLabel } = await lib('agent.mjs');
+test('omp is recognised from its session variables and labels its CLI accurately', () => {
+  assert.equal(detectAgent({}, { OMPCODE: '1' }), 'omp');
+  assert.equal(detectAgent({}, { PI_SESSION_ID: 'abc' }), 'omp');
+  assert.equal(cliLabel('omp'), 'omp');
+  assert.equal(cliLabel('omp', 'omp 19.4.1'), 'omp');
+  assert.equal(cliLabel('omp', 'wrapper 1.0'), 'wrapper, found as the omp command');
+});
+
 
 test('Codex is recognised by the variables it sets for every command', () => {
   assert.equal(detectAgent({}, { CODEX_THREAD_ID: 'abc' }), 'codex');
@@ -33,6 +41,17 @@ test('a map built under Codex records it, and leaves the project notes alone', (
     assert.ok(!fs.existsSync(path.join(root, 'AGENTS.md')), 'no AGENTS.md');
   } finally { cleanup(root); }
 });
+test('a map built under omp records it, and leaves project notes alone', () => {
+  const root = shopApp();
+  try {
+    run('scan.mjs', root);
+    const out = run('build.mjs', root, '--agent', 'omp');
+    assert.equal(readGraph(root).meta.agent, 'omp');
+    assert.match(out, /AGENT {2}omp/);
+    assert.ok(!fs.existsSync(path.join(root, 'CLAUDE.local.md')), 'no CLAUDE.local.md');
+  } finally { cleanup(root); }
+});
+
 
 test('a map built under Claude Code records it, and adds the CLAUDE.local.md note only when asked', () => {
   const root = shopApp();

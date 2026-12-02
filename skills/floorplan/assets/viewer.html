@@ -626,8 +626,11 @@ const AGENT_ID = window.FLOORPLAN_SERVER?.engine || window.FLOORPLAN_SERVER?.wan
 const AGENT = AGENT_ID === 'codex'
   ? { id: 'codex', name: 'Codex', app: 'Codex', cli: 'Codex', docs: 'https://developers.openai.com/codex',
       signIn: 'Open the Codex app (or run <code>codex login</code> in a terminal) to sign in, then ask again.' }
+  : AGENT_ID === 'omp'
+  ? { id: 'omp', name: 'OMP', app: 'Oh My Pi', cli: 'OMP', docs: 'https://omp.sh/docs/cli',
+      signIn: 'Sign in to your OMP profile, then ask again.' }
   : AGENT_ID === 'none'
-  ? { id: 'none', name: 'AI', app: 'your AI coding agent', cli: 'the Claude Code CLI or Codex', docs: 'https://github.com/haydenschmitty/floorplan#install',
+  ? { id: 'none', name: 'AI', app: 'your AI coding agent', cli: 'the Claude Code CLI, Codex or OMP', docs: 'https://github.com/haydenschmitty/floorplan#install',
       signIn: 'Sign in to it in a terminal, then ask again.' }
   : { id: 'claude', name: 'Claude', app: 'Claude Code', cli: 'the Claude Code CLI', docs: 'https://docs.claude.com/en/docs/claude-code/overview',
       signIn: 'Run <code>claude</code> in a terminal once to sign in, then ask again.' };
@@ -2011,7 +2014,7 @@ function highlightFlow(a, b) {
   anim.beginElement?.();
 }
 
-// ======================= ask (Claude Code CLI or Codex via serve.mjs, or the Claude app) =======================
+// ======================= ask (Claude Code CLI, Codex or OMP via serve.mjs, or the Claude app) =======================
 const Q = createGraphQuery(G);
 const askState = { engine: null, sample: null, busy: false, ctl: null, session: null, turns: [], last: null };
 const askInput = $('#ask-input'), askSend = $('#ask-send'), sheet = $('#ask-sheet'), warn = $('#ask-warn');
