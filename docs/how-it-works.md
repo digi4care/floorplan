@@ -76,7 +76,7 @@ By default everything is written for the app's owner, not an engineer: what each
 - connects the parts, using imports, matched requests and the AI's explicit connections;
 - runs the **Health** check;
 - detects **screens**: Next.js, React Router, Vue, SvelteKit, Remix, Nuxt, Astro, Expo, Angular, TanStack, and a Shopify theme's templates (an alternate template like `product.preorder.json` as `/products/:handle?view=preorder`);
-- writes `graph.json` and the self-contained `index.html`, noting whether Claude Code or Codex made it, so the map's Ask bar and fix prompts name the right one.
+- writes `graph.json` and the self-contained `index.html`, noting whether Claude Code, Codex or OMP made it, so the map's Ask bar and fix prompts name the right one.
 
 The map lays itself out in your browser with [ELK](https://eclipse.dev/elk/), so the build itself is fast.
 
@@ -126,8 +126,9 @@ The map's server answers each question with the AI on your computer, in your pro
 
 - **Claude Code:** it runs `claude -p` with read-only tools only: reading and searching files, and `floorplan/query.mjs`, which looks things up in the map. It starts without any of your MCP servers (`--strict-mcp-config` with an empty list), since answers never use them and their tool descriptions alone can make a question too long, and it’s told not to read the map’s own generated files.
 - **Codex:** it runs `codex exec` in Codex's read-only sandbox, with the same lookups. These runs aren't saved to your Codex history, so a follow-up brings the last few questions and answers along. Codex has no option that leaves out only its MCP servers, so the ones you set up for Codex are loaded too; if questions fail as too long, turn off the ones you don't need (`enabled = false` in `~/.codex/config.toml`).
+- **OMP (Oh My Pi):** at startup it runs `omp models --json` in the codebase root to list the effective provider-qualified models and Thinking variants available there, and answers each question through `omp -p --mode=json --no-session` with read-only tools (`--tools read,grep,glob`, `--approval-mode always-ask`) and `--no-skills --no-rules --no-extensions --no-context-files`. Runs aren't saved as OMP sessions, so follow-ups carry the last few questions and answers along even if you switch models or Thinking levels between turns. On blueprints, **Change** validates the response envelope locally before running `plan.mjs` and `build.mjs --check` (with one repair attempt and rollback on failure), since OMP's CLI does not enforce a response schema.
 
-It uses whichever made the map, and the other one if that isn't installed. Either way it answers with text plus the cards to show, so answers can cite real code.
+It uses whichever made the map, and falls back to the others in order if that one isn't installed. Either way it answers with text plus the cards to show, so answers can cite real code.
 
 In the Claude app, the map asks Claude through the app instead, with the same lookups but no access to your source.
 

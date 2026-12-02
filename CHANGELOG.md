@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- **OMP can answer questions and propose blueprint changes:** Ask runs through `omp -p --mode=json` without saving a CLI session and with read-only tools. Change is available only for blueprints; Floorplan validates the response and runs `plan.mjs` and `build.mjs --check` before saving, with one repair attempt and rollback on failure. OMP's CLI does not enforce a response schema.
+- **OMP can answer questions and propose blueprint changes:** Ask runs through `omp -p --mode=json --no-session` with read-only tools, a searchable **Model and Thinking** modal scoped to OMP's effective model catalog for the codebase root (switchable between follow-ups while retaining earlier turns), and sanitized **Ollama settings** diagnostics (endpoint, context length, `OLLAMA_API_KEY` presence, and browser CSP violations without exposing secrets or URL credentials, queries or fragments) when an Ollama Ask fails. Blueprint **Change** validates the response envelope locally and runs `plan.mjs` and `build.mjs --check` before saving, with one repair attempt and rollback on failure, since OMP's CLI does not enforce a response schema.
 
 ## 0.11.0 (2026-11-16)
 

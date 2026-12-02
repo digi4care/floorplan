@@ -117,8 +117,9 @@ Guided walkthroughs of the app's main jobs, like "Checkout" or "Sign up". A flow
 Type into the Ask bar at the bottom and press **Enter**. Claude or Codex answers in a few sentences and shows an **answer board**: just the cards involved, how they connect, a short note on each, and a numbered walkthrough when the answer is a sequence. Follow-up suggestions appear under the answer. **Back to map** returns to where you were.
 
 - **Right-click → Ask about this** on any card or line adds it to your question as context.
-- The label in the bar shows what's answering. **Claude Code** means the Claude Code CLI and **Codex** means Codex, both running on your computer and able to read your source code. **Claude** means the map was opened in the Claude app, which answers from the map alone.
-- If neither is available, the bar explains what's needed. See [Troubleshooting](troubleshooting.md).
+- The label in the bar shows what's answering. **Claude Code** means the Claude Code CLI, **Codex** means Codex, and **Oh My Pi** means OMP, all running on your computer and able to read your source code. **Claude** means the map was opened in the Claude app, which answers from the map alone.
+- With **Oh My Pi**, the Ask bar includes a **Model and Thinking** button that opens a searchable dialog listing OMP's effective models for the project (plus **OMP default**) and the **Thinking** levels the selected model supports (plus **Default**, which leaves OMP's config in charge without an override). You can change the model or Thinking level between follow-up questions while keeping earlier questions and answers in context. When an Ask with an `ollama/…` model fails, the error sheet includes an **Ollama settings** disclosure with sanitized endpoint override, implicit default, context length, `OLLAMA_API_KEY` presence, and browser Content-Security-Policy violation details (never showing secret values or URL credentials, queries or fragments).
+- If none is available, the bar explains what's needed. See [Troubleshooting](troubleshooting.md).
 
 ## Blueprints
 
