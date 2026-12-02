@@ -6,10 +6,11 @@ The map is open without a way to ask questions. Either:
 - or open the map in the Claude app: ask Claude to "publish my floorplan to the Claude app". Answers there come from the map only.
 
 ### The CLI is installed but isn't found
-`serve.mjs` looks for `claude` on your PATH and in `~/.local/bin`. If it lives somewhere else:
+`serve.mjs` looks for `claude` and `omp` on your PATH and in `~/.local/bin`. If yours lives somewhere else:
 
 ```bash
 node floorplan/serve.mjs --claude /path/to/claude
+node floorplan/serve.mjs --omp /path/to/omp
 ```
 
 ### Codex: the Ask bar says it needs Codex
@@ -51,7 +52,7 @@ Ask Claude or Codex to "update the floorplan". If a tab was already open, it rel
 Maps made before version 0.1.3 load their layout engine from the internet, so check your connection or any content blocker, or ask Claude to "update the floorplan". Newer maps have everything built in and work offline.
 
 ### The Ask bar has no Change switch
-**Change** appears only on a [blueprint](getting-started.md#plan-something-you-havent-built-yet), opened through its server (`node floorplan/serve.mjs`) with the Claude Code CLI or Codex available. A map of real code doesn't have it: ask Claude Code or Codex to change the code, then update the floorplan.
+**Change** appears only on a [blueprint](getting-started.md#plan-something-you-havent-built-yet), opened through its server (`node floorplan/serve.mjs`) with the Claude Code CLI, Codex or OMP available. A map of real code doesn't have it: ask Claude Code, Codex or OMP to change the code, then update the floorplan.
 
 ### A change to a blueprint failed, or I don't like it
 If the updated plan doesn't pass Floorplan's checks after a second try, nothing is saved and the map stays as it was; try asking more specifically. If a change went through but isn't what you wanted, press **Undo** in its summary, or ask for another change. The previous versions are kept in `floorplan/.cache/history/`.

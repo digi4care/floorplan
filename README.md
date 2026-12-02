@@ -163,7 +163,16 @@ Want to click around yourself? Open the [live demo](https://haydenschmitty.githu
 
 ## Install
 
-You need [Node.js 18+](https://nodejs.org) and either Claude Code or Codex. Floorplan runs on the plan you already have, with no API keys.
+You need [Node.js 18+](https://nodejs.org) and Claude Code, Codex, or [Oh My Pi](https://omp.sh). Floorplan runs on the plan you already have, with no API keys.
+
+### Oh My Pi
+
+```bash
+omp plugin marketplace add haydenschmitty/floorplan
+omp plugin install floorplan@floorplan
+```
+
+The map uses the OMP profile you are already signed in to, adds a searchable **Model and Thinking** picker to the Ask bar, and supports locally validated blueprint **Change**. More in [Using the map](docs/using-the-map.md#asking-questions) and [How it works](docs/how-it-works.md#asking-questions).
 
 ### Claude Code
 
