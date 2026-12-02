@@ -2,6 +2,11 @@
 import fs from 'node:fs';
 
 const args = process.argv.slice(2);
+if (args[0] === 'models' && args[1] === '--json') {
+  const file = new URL('.fake-omp-models.json', `file://${process.cwd()}/`);
+  console.log(fs.readFileSync(file, 'utf8'));
+  process.exit(0);
+}
 if (args[0] === '--version') { console.log('omp 19.4.1-test'); process.exit(0); }
 let input = '';
 process.stdin.on('data', (d) => { input += d; });

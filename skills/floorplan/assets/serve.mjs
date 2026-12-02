@@ -192,10 +192,52 @@ function cliEnv() {
 }
 let version = null;
 if (cli) { try { version = execFileSync(cli.cmd, [...cli.args, '--version'], { encoding: 'utf8', timeout: 15000, stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true }).trim(); } catch {} }
+// OMP resolves its effective model catalog from cwd. Expose provider-qualified selectors and normalized Thinking variants only.
+let ompModels = [];
+if (engine === 'omp' && cli) {
+  try {
+    const data = JSON.parse(execFileSync(cli.cmd, [...cli.args, 'models', '--json'], {
+      cwd: root, env: cliEnv(), encoding: 'utf8', timeout: 15000,
+      stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true,
+    }));
+    const rows = Array.isArray(data) ? data : data.models;
+    if (Array.isArray(rows)) ompModels = rows
+      .filter((entry) => typeof entry?.id === 'string' && typeof entry?.name === 'string')
+      .map((entry) => {
+        const selector = typeof entry.selector === 'string' && entry.selector
+          ? entry.selector
+          : typeof entry.provider === 'string' && entry.provider && entry.id
+            ? `${entry.provider}/${entry.id}` : '';
+        return { provider: typeof entry.provider === 'string' ? entry.provider : '', id: entry.id, selector, name: entry.name,
+          thinking: Array.isArray(entry.thinking) ? [...new Set(entry.thinking.filter((v) => typeof v === 'string'))] : [] };
+      })
+      .filter((entry) => entry.selector);
+  } catch {}
+}
+function safeOllamaEndpoint(value) {
+  if (!value) return null;
+  try {
+    const url = new URL(value);
+    if (!['http:', 'https:'].includes(url.protocol) || !url.hostname) return null;
+    let safePath = url.pathname.replace(/\/+$/, '');
+    const key = process.env.OLLAMA_API_KEY;
+    if (key) for (const secret of [key, encodeURIComponent(key)]) safePath = safePath.split(secret).join('[redacted]');
+    return `${url.origin}${safePath}`;
+  } catch { return null; }
+}
+const endpointSource = process.env.OLLAMA_BASE_URL ? 'OLLAMA_BASE_URL' : process.env.OLLAMA_HOST ? 'OLLAMA_HOST' : null;
+const contextValue = Number(process.env.OLLAMA_CONTEXT_LENGTH);
+const contextLength = /^\d+$/.test(process.env.OLLAMA_CONTEXT_LENGTH || '') && Number.isSafeInteger(contextValue) && contextValue > 0
+  ? String(contextValue) : null;
+const ollamaEnvironment = {
+  endpoint: endpointSource ? { source: endpointSource, value: safeOllamaEndpoint(process.env[endpointSource]) } : null,
+  contextLength,
+  apiKeySet: Boolean(process.env.OLLAMA_API_KEY),
+  defaultEndpoint: 'http://127.0.0.1:11434',
+  note: 'No env override means OMP may use explicit provider config.',
+};
 
-// The page, the graph, and the instructions and answer schema (from query.mjs's inlined graph-query
-// code). Loaded at start and again whenever the map is rebuilt.
-const inject = `<script>window.FLOORPLAN_SERVER=${scriptJson({ token, cli: !!cli, engine, want, version, model: model || null, change: canChange, editor })};</script>`;
+const inject = `<script>window.FLOORPLAN_SERVER=${scriptJson({ token, cli: !!cli, engine, want, version, model: model || null, models: engine === 'omp' ? ompModels : [], ollama: engine === 'omp' ? ollamaEnvironment : null, change: canChange, editor })};</script>`;
 let page, G, core, MODES;
 function load() {
   const html = fs.readFileSync(path.join(here, 'index.html'), 'utf8');
@@ -360,6 +402,7 @@ function claudeRun(body, mode) {
 // Codex: `codex exec` in its read-only sandbox, answering in the schema. Runs are ephemeral (nothing lands
 // in the person's Codex history), so a follow-up carries the last few questions and answers with it.
 const convos = new Map();
+const ompConvos = new Map();
 function codexRun(body, mode) {
   const session = convos.has(body.session) ? body.session : crypto.randomBytes(8).toString('hex');
   const turns = convos.get(session) || [];
@@ -390,18 +433,24 @@ function codexRun(body, mode) {
 // answer; turn_end can contain only a preamble, so prefer the terminal agent_end's final assistant message.
 const ompText = (message) => (message?.content || []).filter((c) => c?.type === 'text').map((c) => c.text).join('');
 function ompRun(body, mode) {
-  const session = convos.has(body.session) ? body.session : crypto.randomBytes(8).toString('hex');
-  const turns = convos.get(session) || [];
+  const prior = ompConvos.get(body.session);
+  const session = prior ? body.session : crypto.randomBytes(8).toString('hex');
+  const turns = prior?.turns || [];
+  const selection = {
+    model: body.model !== undefined ? body.model : prior?.model || (ompModels.some((item) => item.selector === model) ? model : ''),
+    thinking: body.thinking !== undefined ? body.thinking : prior?.thinking || '',
+  };
   const question = String(body.question || '').slice(0, 4000);
   const earlier = turns.length ? `\n\nEarlier in this conversation:\n${turns.map((t) => `Q: ${t.q}\nA: ${t.a}`).join('\n\n')}` : '';
   const args = [...cli.args, '-p', '--mode=json', '--no-session', '--cwd', root,
     '--no-skills', '--no-rules', '--no-extensions', '--no-context-files',
     '--tools', 'read,grep,glob', '--approval-mode', 'always-ask'];
-  if (model) args.push('--model', model);
+  if (selection.model) args.push('--model', selection.model);
+  if (selection.thinking) args.push(`--thinking=${selection.thinking}`);
   let last = '', error = '';
   const answer = (out, text) => {
     const a = parseAnswer({ result: text });
-    convos.set(session, [...turns, { q: question.slice(0, 500), a: String(a.answer || '').slice(0, 1500) }].slice(-4));
+    ompConvos.set(session, { model: selection.model, thinking: selection.thinking, turns: [...turns, { q: question.slice(0, 500), a: String(a.answer || '').slice(0, 1500) }].slice(-4) });
     out.answer({ ...a, session });
   };
   return {
@@ -470,6 +519,38 @@ function ask(req, res, body) {
   res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store', Connection: 'keep-alive' });
   const send = (event, data) => { if (!res.writableEnded) res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`); };
   if (!cli) { send('failure', { code: 'cli_missing', message: `${ENGINES[want].name} not found.` }); return res.end(); }
+  if (engine === 'omp' && body.mode !== 'change') {
+    const prior = ompConvos.get(body.session);
+    const selectedModel = body.model !== undefined ? (body.model || '') : prior?.model || '';
+    const selectedThinking = body.thinking !== undefined ? (body.thinking || '') : prior?.thinking || '';
+    const isOllama = selectedModel.startsWith('ollama/');
+    const entry = selectedModel ? ompModels.find((item) => item.selector === selectedModel) : null;
+    const ollamaDiagnostic = isOllama ? { model: selectedModel, thinking: selectedThinking, version, environment: ollamaEnvironment } : null;
+    if (selectedModel && !entry) {
+      send('failure', { code: 'cli_error', message: 'That model is not available for this map.', ...(ollamaDiagnostic ? { ollama: ollamaDiagnostic } : {}) });
+      return res.end();
+    }
+    if (selectedThinking && (!entry || !entry.thinking.includes(selectedThinking))) {
+      send('failure', { code: 'cli_error', message: 'That Thinking level is not available for this model.', ...(ollamaDiagnostic ? { ollama: ollamaDiagnostic } : {}) });
+      return res.end();
+    }
+    runAgent(res, send, body)
+      .then((a) => send('answer', a), (e) => {
+        if (e !== CLOSED) {
+          let message = e.message;
+          if (isOllama) {
+            if (process.env.OLLAMA_API_KEY) message = message.split(process.env.OLLAMA_API_KEY).join('[redacted]');
+            message = message.replace(/https?:\/\/[^\s"'<>]+/gi, (raw) => {
+              const suffix = /[.,;:!?)]$/.test(raw) ? raw.slice(-1) : '';
+              return (safeOllamaEndpoint(raw.replace(/[.,;:!?)]$/, '')) || '[redacted URL]') + suffix;
+            });
+          }
+          send('failure', { code: failCode(message), message, ...(ollamaDiagnostic ? { ollama: ollamaDiagnostic } : {}) });
+        }
+      })
+      .finally(() => res.end());
+    return;
+  }
   if (body.mode === 'change') return changePlan(res, send, body);
   runAgent(res, send, body)
     .then((a) => send('answer', a), (e) => { if (e !== CLOSED) send('failure', { code: failCode(e.message), message: e.message }); })

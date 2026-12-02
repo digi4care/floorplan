@@ -5,6 +5,7 @@ import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
+import vm from 'node:vm';
 import { execFileSync, spawn } from 'node:child_process';
 import { REPO, shopApp, run, cleanup } from './helpers.mjs';
 
@@ -28,15 +29,49 @@ async function serve(env, args = []) {
   });
   const html = await (await fetch(base + '/')).text();
   const page = JSON.parse(/window\.FLOORPLAN_SERVER=(\{.*?\});/.exec(html)[1]);
-  return { base, token: page.token, page, calls: () => fs.readFileSync(log, 'utf8').trim().split('\n').map((l) => JSON.parse(l)) };
+  return { base, token: page.token, page, calls: () => fs.existsSync(log) ? fs.readFileSync(log, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)) : [] };
 }
 
 /** Asks one question and returns its server-sent events as [{ event, data }]. */
-async function ask(s, question, session) {
-  const r = await fetch(s.base + '/api/ask', { method: 'POST', headers: { 'content-type': 'application/json', 'x-floorplan-token': s.token }, body: JSON.stringify({ question, session }) });
+async function ask(s, question, session, model, thinking) {
+  const r = await fetch(s.base + '/api/ask', { method: 'POST', headers: { 'content-type': 'application/json', 'x-floorplan-token': s.token }, body: JSON.stringify({ question, session, model, thinking }) });
   return (await r.text()).split('\n\n').filter(Boolean).map((b) => ({ event: /^event: (\w+)/.exec(b)[1], data: JSON.parse(/^data: (.*)$/m.exec(b)[1]) }));
 }
 const pick = (events, name) => events.filter((e) => e.event === name).map((e) => e.data);
+
+test('OMP model filtering matches names, IDs, and selectors, always retains default, and restores on clear', () => {
+  const viewer = fs.readFileSync(path.join(REPO, 'skills', 'floorplan', 'assets', 'viewer.html'), 'utf8');
+  const source = /function matchingOmpModels\(models, query\) \{[\s\S]*?\n\}/.exec(viewer)?.[0];
+  assert.ok(source, 'viewer defines its OMP model filtering behavior');
+  const matchingOmpModels = vm.runInNewContext(`(${source.replace(/^function matchingOmpModels/, 'function')})`);
+  const models = [
+    { id: 'alpha-v2', selector: 'vendor/alpha-v2', name: 'Alpha Model' },
+    { id: 'beta', selector: 'vendor/beta', name: 'Beta Model' },
+  ];
+  const filtered = (query) => JSON.parse(JSON.stringify(matchingOmpModels(models, query)));
+  assert.deepEqual(filtered('ALPHA'), [{ selector: '', id: '', name: 'OMP default' }, models[0]], 'matches display names case-insensitively and keeps default');
+  assert.deepEqual(filtered('VENDOR/BETA'), [{ selector: '', id: '', name: 'OMP default' }, models[1]], 'matches stable selectors case-insensitively and keeps default');
+  assert.deepEqual(filtered('unlisted'), [{ selector: '', id: '', name: 'OMP default' }], 'keeps only default for a no-match query');
+  assert.deepEqual(filtered(''), [{ selector: '', id: '', name: 'OMP default' }, ...models], 'clearing restores the entire scoped catalog');
+});
+
+test('OMP model identity uses the provider-qualified selector, never the raw ID', async () => {
+  fs.writeFileSync(path.join(root, '.fake-omp-models.json'), JSON.stringify([
+    { provider: 'ollama', id: 'gemma4:26b', selector: 'ollama/gemma4:26b', name: 'Gemma 4 26B', thinking: ['low', 'high'] },
+  ]));
+  const s = await serve({
+    FLOORPLAN_CLAUDE: path.join(root, 'no-such-cli'),
+    FLOORPLAN_CODEX: path.join(root, 'no-such-cli'),
+    FLOORPLAN_OMP: path.join(FAKE, 'fake-omp.mjs'),
+  });
+  assert.deepEqual(s.page.models, [{ provider: 'ollama', id: 'gemma4:26b', selector: 'ollama/gemma4:26b', name: 'Gemma 4 26B', thinking: ['low', 'high'] }]);
+  const [unqualified] = pick(await ask(s, 'Reject raw ID', undefined, 'gemma4:26b'), 'failure');
+  assert.match(unqualified.message, /model is not available/i);
+  assert.equal(s.calls().length, 0, 'rejects a raw ID before spawning OMP');
+  const [answer] = pick(await ask(s, 'Use qualified selector', undefined, 'ollama/gemma4:26b', 'high'), 'answer');
+  assert.ok(answer);
+  assert.deepEqual(s.calls()[0].args.slice(s.calls()[0].args.indexOf('--model'), s.calls()[0].args.indexOf('--model') + 2), ['--model', 'ollama/gemma4:26b']);
+});
 
 // built "by Claude Code" whichever agent runs the tests, so the engine order below is predictable
 before(() => { root = shopApp(); run('scan.mjs', root); run('build.mjs', root, '--no-claude-md', '--agent', 'claude'); });
@@ -45,6 +80,112 @@ after(async () => {
   await Promise.all(servers.filter((s) => s.exitCode === null).map((s) => new Promise((resolve) => { s.once('exit', resolve); s.kill(); })));
   cleanup(root);
 });
+
+
+test('OMP Ask can switch model and Thinking on a follow-up while retaining prior turns', async () => {
+  fs.writeFileSync(path.join(root, '.fake-omp-models.json'), JSON.stringify([
+    { provider: 'scope', id: 'model-a', name: 'Model A', thinking: ['low', 'high'] },
+    { provider: 'scope', id: 'model-b', name: 'Model B', thinking: ['medium'] },
+  ]));
+  const s = await serve({
+    FLOORPLAN_CLAUDE: path.join(root, 'no-such-cli'),
+    FLOORPLAN_CODEX: path.join(root, 'no-such-cli'),
+    FLOORPLAN_OMP: path.join(FAKE, 'fake-omp.mjs'),
+  });
+  const [first] = pick(await ask(s, 'How do refunds work?', undefined, 'scope/model-a', 'high'), 'answer');
+  assert.ok(first);
+  const [stale] = pick(await ask(s, 'Invalid model', first.session, 'scope/not-listed', ''), 'failure');
+  assert.match(stale.message, /model.*available/i);
+  const [unsupported] = pick(await ask(s, 'Invalid Thinking', first.session, 'scope/model-b', 'high'), 'failure');
+  assert.match(unsupported.message, /thinking.*not available/i);
+  const [second] = pick(await ask(s, 'Who can ask for one?', first.session, 'scope/model-b', 'medium'), 'answer');
+  assert.ok(second);
+  const calls = s.calls();
+  assert.equal(calls.length, 2);
+  assert.deepEqual(calls[1].args.slice(calls[1].args.indexOf('--model'), calls[1].args.indexOf('--model') + 2), ['--model', 'scope/model-b']);
+  assert.ok(calls[1].args.includes('--thinking=medium'));
+  assert.ok(calls[1].args.includes('--no-session'));
+  assert.match(calls[1].input, /Earlier in this conversation:\nQ: How do refunds work\?/);
+});
+
+test('OMP Ask sends the current model and Thinking every turn and Default omits overrides', async () => {
+  fs.writeFileSync(path.join(root, '.fake-omp-models.json'), JSON.stringify([
+    { provider: 'scope', id: 'model-a', selector: 'scope/model-a', name: 'Model A', thinking: ['low', 'high'] },
+    { provider: 'scope', id: 'model-b', selector: 'scope/model-b', name: 'Model B', thinking: ['medium'] },
+  ]));
+  const s = await serve({
+    FLOORPLAN_CLAUDE: path.join(root, 'no-such-cli'),
+    FLOORPLAN_CODEX: path.join(root, 'no-such-cli'),
+    FLOORPLAN_OMP: path.join(FAKE, 'fake-omp.mjs'),
+  });
+  const [first] = pick(await ask(s, 'First', undefined, 'scope/model-a', 'low'), 'answer');
+  const [second] = pick(await ask(s, 'Second', first.session, 'scope/model-b', 'medium'), 'answer');
+  assert.ok(second);
+  const calls = s.calls();
+  assert.deepEqual(calls[0].args.slice(calls[0].args.indexOf('--model'), calls[0].args.indexOf('--model') + 2), ['--model', 'scope/model-a']);
+  assert.ok(calls[0].args.includes('--thinking=low'));
+  assert.deepEqual(calls[1].args.slice(calls[1].args.indexOf('--model'), calls[1].args.indexOf('--model') + 2), ['--model', 'scope/model-b']);
+  assert.ok(calls[1].args.includes('--thinking=medium'));
+  const [defaultAnswer] = pick(await ask(s, 'Default', undefined, '', ''), 'answer');
+  assert.ok(defaultAnswer);
+  const defaultCall = s.calls()[2];
+  assert.ok(!defaultCall.args.includes('--model'));
+  assert.ok(!defaultCall.args.some((arg) => arg.startsWith('--thinking=')));
+});
+
+
+test('OMP settings control is one accessible searchable modal with Apply, Cancel, and Default', () => {
+  const viewer = fs.readFileSync(path.join(REPO, 'skills', 'floorplan', 'assets', 'viewer.html'), 'utf8');
+  assert.match(viewer, /document\.createElement\('dialog'\)/);
+  assert.match(viewer, /modal\.showModal\(\)/);
+  assert.match(viewer, /Search models by name or ID/);
+  assert.match(viewer, /data-apply/);
+  assert.match(viewer, /data-cancel/);
+  assert.match(viewer, /\['Default', \.\.\.variants\]/);
+  assert.match(viewer, /trigger\.textContent = .+\n\s*label\(\);/);
+  assert.doesNotMatch(viewer, /<select[^>]*id="ask-model"/);
+  assert.match(viewer, /summary\.textContent = 'Ollama settings'/);
+  assert.match(viewer, /document\.addEventListener\('securitypolicyviolation', onPolicyViolation\)/);
+  assert.match(viewer, /add\('CSP effective directive', violation\.effectiveDirective\)/);
+  assert.match(viewer, /add\('CSP violated directive', violation\.violatedDirective\)/);
+  assert.match(viewer, /description\.textContent = value == null \|\| value === '' \? 'Not set' : String\(value\)/);
+  assert.match(viewer, /safeDiagnosticUrl\(event\.blockedURI\)/);
+  assert.match(viewer, /safeDiagnosticUrl\(event\.sourceFile\)/);
+});
+test('OMP model settings stay editable after a failed Ask and after success', () => {
+  const viewer = fs.readFileSync(path.join(REPO, 'skills', 'floorplan', 'assets', 'viewer.html'), 'utf8');
+  assert.match(viewer, /if \(mode === 'ask'\) \{ body\.model = askState\.model \|\| ''; body\.thinking = askState\.thinking \|\| ''; \}/);
+  assert.doesNotMatch(viewer, /askState\.lockModel/);
+  assert.doesNotMatch(viewer, /Model and Thinking choices are fixed for this conversation/);
+  assert.doesNotMatch(viewer, /locked \? 'disabled'/);
+});
+
+
+test('OMP model discovery and first Ask leave the user config unchanged', async () => {
+  const home = path.join(root, 'omp-home');
+  const config = path.join(home, '.omp', 'agent', 'settings.json');
+  fs.mkdirSync(path.dirname(config), { recursive: true });
+  const sentinel = Buffer.from('{"defaultModel":"sentinel/model"}\n');
+  fs.writeFileSync(config, sentinel);
+  fs.writeFileSync(path.join(root, '.fake-omp-models.json'), JSON.stringify([
+    { provider: 'scope', id: 'model-a', selector: 'scope/model-a', name: 'Model A' },
+  ]));
+  const s = await serve({
+    HOME: home,
+    XDG_CONFIG_HOME: path.join(home, '.config'),
+    FLOORPLAN_CLAUDE: path.join(root, 'no-such-cli'),
+    FLOORPLAN_CODEX: path.join(root, 'no-such-cli'),
+    FLOORPLAN_OMP: path.join(FAKE, 'fake-omp.mjs'),
+  });
+  assert.equal(s.page.engine, 'omp');
+  assert.deepEqual(s.page.models, [{ provider: 'scope', id: 'model-a', selector: 'scope/model-a', name: 'Model A', thinking: [] }]);
+  const [answer] = pick(await ask(s, 'How do refunds work?', undefined, 'scope/model-a'), 'answer');
+  assert.ok(answer);
+  assert.deepEqual(fs.readFileSync(config), sentinel);
+  const call = s.calls()[0];
+  assert.deepEqual(call.args.slice(call.args.indexOf('--model'), call.args.indexOf('--model') + 2), ['--model', 'scope/model-a']);
+});
+
 
 
 test('with only OMP installed, Ask parses JSONL and uses a read-only ephemeral run', async () => {
@@ -62,9 +203,9 @@ test('with only OMP installed, Ask parses JSONL and uses a read-only ephemeral r
   assert.equal(answer.title, 'Refunds');
   assert.equal(answer.answer, 'Refunds go through [[f:shop-api/routes/orders.js]].');
   assert.deepEqual(answer.items.map((i) => i.id), ['f:shop-api/routes/orders.js']);
+  const call = s.calls()[0];
   assert.match(answer.session, /^[0-9a-f]{16}$/);
-
-  const [call] = s.calls();
+  assert.ok(!call.args.includes('--model'), 'OMP default must omit --model');
   const flag = (name) => call.args[call.args.indexOf(name) + 1];
   assert.ok(call.args.includes('-p'));
   assert.ok(call.args.includes('--mode=json'));
@@ -101,6 +242,68 @@ test('an OMP run that cannot reach a model reports failure rather than an empty 
   const [failure] = pick(await ask(s, 'SIGNED-OUT question'), 'failure');
   assert.equal(failure.code, 'cli_error');
   assert.equal(pick(await ask(s, 'SIGNED-OUT again'), 'answer').length, 0);
+});
+
+test('failed Ollama Ask exposes redacted diagnostics without endpoint credentials or secrets', async () => {
+  fs.writeFileSync(path.join(root, '.fake-omp-models.json'), JSON.stringify([
+    { provider: 'ollama', id: 'gemma4:26b', selector: 'ollama/gemma4:26b', name: 'Gemma 4 26B', thinking: ['high'] },
+  ]));
+  const s = await serve({
+    FLOORPLAN_CLAUDE: path.join(root, 'no-such-cli'),
+    FLOORPLAN_CODEX: path.join(root, 'no-such-cli'),
+    FLOORPLAN_OMP: path.join(FAKE, 'fake-omp.mjs'),
+    OLLAMA_BASE_URL: 'https://user:topsecret@ollama.example:11434/v1?token=private#fragment',
+    OLLAMA_HOST: 'http://ignored.example',
+    OLLAMA_CONTEXT_LENGTH: '32768',
+    OLLAMA_API_KEY: 'never-display-this',
+  });
+  assert.deepEqual(s.page.ollama, {
+    endpoint: { source: 'OLLAMA_BASE_URL', value: 'https://ollama.example:11434/v1' },
+    contextLength: '32768',
+    apiKeySet: true,
+    defaultEndpoint: 'http://127.0.0.1:11434',
+    note: 'No env override means OMP may use explicit provider config.',
+  });
+  const [failure] = pick(await ask(s, 'SIGNED-OUT question', undefined, 'ollama/gemma4:26b', 'high'), 'failure');
+  assert.equal(failure.ollama.model, 'ollama/gemma4:26b');
+  assert.equal(failure.ollama.thinking, 'high');
+  assert.equal(failure.ollama.version, 'omp 19.4.1-test');
+  assert.deepEqual(failure.ollama.environment, s.page.ollama);
+  assert.doesNotMatch(JSON.stringify({ page: s.page, failure }), /topsecret|private|fragment|never-display-this|user:/);
+});
+
+test('Ollama diagnostics identify no env override and ignore invalid context length', async () => {
+  const s = await serve({
+    FLOORPLAN_CLAUDE: path.join(root, 'no-such-cli'),
+    FLOORPLAN_CODEX: path.join(root, 'no-such-cli'),
+    FLOORPLAN_OMP: path.join(FAKE, 'fake-omp.mjs'),
+    OLLAMA_BASE_URL: '',
+    OLLAMA_HOST: '',
+    OLLAMA_CONTEXT_LENGTH: '0',
+    OLLAMA_API_KEY: '',
+  });
+  assert.deepEqual(s.page.ollama, {
+    endpoint: null,
+    contextLength: null,
+    apiKeySet: false,
+    defaultEndpoint: 'http://127.0.0.1:11434',
+    note: 'No env override means OMP may use explicit provider config.',
+  });
+  const [failure] = pick(await ask(s, 'SIGNED-OUT question', undefined, 'ollama/gemma4:26b'), 'failure');
+  assert.equal(failure.ollama.environment.endpoint, null);
+});
+
+test('Ollama diagnostics use OLLAMA_HOST when BASE_URL is absent and redact URL secrets', async () => {
+  const s = await serve({
+    FLOORPLAN_CLAUDE: path.join(root, 'no-such-cli'),
+    FLOORPLAN_CODEX: path.join(root, 'no-such-cli'),
+    FLOORPLAN_OMP: path.join(FAKE, 'fake-omp.mjs'),
+    OLLAMA_BASE_URL: '',
+    OLLAMA_HOST: 'http://user:hostsecret@ollama.local:11434/api?key=hidden#discard',
+    OLLAMA_API_KEY: 'hostsecret',
+  });
+  assert.deepEqual(s.page.ollama.endpoint, { source: 'OLLAMA_HOST', value: 'http://ollama.local:11434/api' });
+  assert.doesNotMatch(JSON.stringify(s.page.ollama), /hostsecret|hidden|discard|user:/);
 });
 test('open.mjs forwards OMP engine and binary options to the map server', () => {
   const project = shopApp();
