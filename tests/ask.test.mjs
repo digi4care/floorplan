@@ -134,30 +134,362 @@ test('OMP Ask sends the current model and Thinking every turn and Default omits 
 });
 
 
-test('OMP settings control is one accessible searchable modal with Apply, Cancel, and Default', () => {
+function ompViewer({ models = [], ollama = null, model = null, fetch = async () => { throw new Error('offline'); } } = {}) {
   const viewer = fs.readFileSync(path.join(REPO, 'skills', 'floorplan', 'assets', 'viewer.html'), 'utf8');
-  assert.match(viewer, /document\.createElement\('dialog'\)/);
-  assert.match(viewer, /modal\.showModal\(\)/);
-  assert.match(viewer, /Search models by name or ID/);
-  assert.match(viewer, /data-apply/);
-  assert.match(viewer, /data-cancel/);
-  assert.match(viewer, /\['Default', \.\.\.variants\]/);
-  assert.match(viewer, /trigger\.textContent = .+\n\s*label\(\);/);
-  assert.doesNotMatch(viewer, /<select[^>]*id="ask-model"/);
-  assert.match(viewer, /summary\.textContent = 'Ollama settings'/);
-  assert.match(viewer, /document\.addEventListener\('securitypolicyviolation', onPolicyViolation\)/);
-  assert.match(viewer, /add\('CSP effective directive', violation\.effectiveDirective\)/);
-  assert.match(viewer, /add\('CSP violated directive', violation\.violatedDirective\)/);
-  assert.match(viewer, /description\.textContent = value == null \|\| value === '' \? 'Not set' : String\(value\)/);
-  assert.match(viewer, /safeDiagnosticUrl\(event\.blockedURI\)/);
-  assert.match(viewer, /safeDiagnosticUrl\(event\.sourceFile\)/);
+  const escStart = viewer.indexOf('const h = (s) =>');
+  const escEnd = viewer.indexOf('// ---------- when the browser says no ----------');
+  const askStart = viewer.indexOf('const askState =');
+  const askEnd = viewer.indexOf("$('#ask-form').addEventListener('submit'");
+  assert.ok(escStart > 0 && escEnd > escStart && askStart > escEnd && askEnd > askStart);
+  const unesc = (s) => String(s ?? '').replace(/&(?:quot|#39|lt|gt|amp);/g, (m) => ({ '&quot;': '"', '&#39;': "'", '&lt;': '<', '&gt;': '>', '&amp;': '&' })[m]);
+  const matchSel = (node, sel) => {
+    if (!node || !node.tagName || node.tagName.startsWith('#')) return false;
+    if (sel.startsWith('#')) return node.id === sel.slice(1);
+    if (sel.startsWith('.')) return node.classList.contains(sel.slice(1));
+    const m = /^([a-z0-9]+)?(?:\[([a-z0-9-]+)(?:="([^"]*)")?\])?$/i.exec(sel);
+    if (!m || (!m[1] && !m[2])) return false;
+    if (m[1] && node.tagName.toLowerCase() !== m[1].toLowerCase()) return false;
+    if (m[2] && (m[3] !== undefined ? node.getAttribute(m[2]) !== m[3] : !node.hasAttribute(m[2]))) return false;
+    return true;
+  };
+  let doc;
+  const makeEl = (tag) => {
+    const attrs = new Map(), listeners = new Map();
+    const node = {
+      tagName: String(tag).toUpperCase(), id: '', className: '', type: '', value: '', title: '', placeholder: '',
+      hidden: false, disabled: false, open: false, _text: '', children: [], parentNode: null, attrs, listeners, onclick: null,
+      dataset: new Proxy(attrs, {
+        get: (a, k) => a.get('data-' + String(k).replace(/[A-Z]/g, (c) => '-' + c.toLowerCase())),
+        set: (a, k, v) => (a.set('data-' + String(k).replace(/[A-Z]/g, (c) => '-' + c.toLowerCase()), String(v)), true),
+      }),
+      classList: {
+        add(...cs) { const s = new Set(node.className.split(/\s+/).filter(Boolean)); cs.forEach((c) => s.add(c)); node.className = [...s].join(' '); },
+        remove(...cs) { const s = new Set(node.className.split(/\s+/).filter(Boolean)); cs.forEach((c) => s.delete(c)); node.className = [...s].join(' '); },
+        contains(c) { return node.className.split(/\s+/).filter(Boolean).includes(c); },
+        toggle(c, force) { const on = force !== undefined ? Boolean(force) : !this.contains(c); on ? this.add(c) : this.remove(c); return on; },
+      },
+      setAttribute(k, v) {
+        const s = String(v ?? ''); attrs.set(k, s);
+        if (k === 'id') node.id = s;
+        if (k === 'class') node.className = s;
+        if (k === 'type') node.type = s;
+        if (k === 'title') node.title = s;
+        if (k === 'placeholder') node.placeholder = s;
+        if (k === 'hidden') node.hidden = true;
+        if (k === 'disabled') node.disabled = true;
+      },
+      getAttribute(k) { return k === 'id' && node.id ? node.id : k === 'class' && node.className ? node.className : attrs.has(k) ? attrs.get(k) : null; },
+      hasAttribute(k) { return attrs.has(k) || (k === 'id' && Boolean(node.id)) || (k === 'class' && Boolean(node.className)); },
+      removeAttribute(k) { attrs.delete(k); if (k === 'hidden') node.hidden = false; if (k === 'disabled') node.disabled = false; },
+      append(...items) {
+        for (const item of items) {
+          const child = typeof item === 'object' && item ? item : Object.assign(makeEl('#text'), { _text: String(item ?? '') });
+          if (child.parentNode) child.parentNode.children = child.parentNode.children.filter((x) => x !== child);
+          child.parentNode = node;
+          node.children.push(child);
+        }
+      },
+      appendChild(child) { node.append(child); return child; },
+      prepend(...items) {
+        for (const child of [...items].reverse()) {
+          if (child.parentNode) child.parentNode.children = child.parentNode.children.filter((x) => x !== child);
+          child.parentNode = node;
+          node.children.unshift(child);
+        }
+      },
+      insertBefore(child, ref) {
+        if (child.parentNode) child.parentNode.children = child.parentNode.children.filter((x) => x !== child);
+        child.parentNode = node;
+        const i = node.children.indexOf(ref);
+        if (i >= 0) node.children.splice(i, 0, child); else node.children.push(child);
+        return child;
+      },
+      get textContent() { return node._text + node.children.map((c) => c.textContent).join(''); },
+      set textContent(v) { node.children = []; node._text = String(v ?? ''); },
+      set innerHTML(html) {
+        node.children = []; node._text = '';
+        const stack = [node], voidTags = new Set(['input', 'img', 'br', 'hr', 'path', 'circle', 'rect', 'ellipse']);
+        const tokenRe = /<!--[\s\S]*?-->|<\/([a-z0-9]+)\s*>|<([a-z0-9]+)((?:\s+[a-z0-9:-]+(?:="[^"]*")?)*)\s*(\/?)>|([^<]+)/gi;
+        let m;
+        while ((m = tokenRe.exec(String(html ?? '')))) {
+          const [, closeTag, openTag, attrStr, selfClose, text] = m;
+          const cur = stack[stack.length - 1];
+          if (text) cur.append(unesc(text));
+          else if (closeTag) { if (stack.length > 1 && cur.tagName.toLowerCase() === closeTag.toLowerCase()) stack.pop(); }
+          else if (openTag) {
+            const child = makeEl(openTag);
+            const attrRe = /([a-z0-9:-]+)(?:="([^"]*)")?/gi;
+            let am;
+            while ((am = attrRe.exec(attrStr || ''))) child.setAttribute(am[1], unesc(am[2] ?? ''));
+            cur.append(child);
+            if (!selfClose && !voidTags.has(openTag.toLowerCase())) stack.push(child);
+          }
+        }
+      },
+      querySelectorAll(sel) {
+        const out = [];
+        const walk = (n) => { for (const c of n.children) { if (matchSel(c, sel)) out.push(c); walk(c); } };
+        walk(node);
+        return out;
+      },
+      querySelector(sel) { return node.querySelectorAll(sel)[0] || null; },
+      closest(sel) {
+        for (let cur = node; cur && cur.tagName && !cur.tagName.startsWith('#'); cur = cur.parentNode) if (matchSel(cur, sel)) return cur;
+        return null;
+      },
+      addEventListener(type, fn) { if (!listeners.has(type)) listeners.set(type, new Set()); listeners.get(type).add(fn); },
+      removeEventListener(type, fn) { listeners.get(type)?.delete(fn); },
+      dispatchEvent(ev) {
+        ev.target ??= node;
+        ev.defaultPrevented ??= false;
+        ev.preventDefault ??= () => { ev.defaultPrevented = true; };
+        for (let cur = node; cur; cur = cur.parentNode) {
+          ev.currentTarget = cur;
+          if (ev.type === 'click' && typeof cur.onclick === 'function') cur.onclick(ev);
+          for (const fn of [...(cur.listeners.get(ev.type) || [])]) fn(ev);
+        }
+        return !ev.defaultPrevented;
+      },
+      click() { node.dispatchEvent({ type: 'click', target: node, button: 0 }); },
+      focus() { doc.activeElement = node; },
+      showModal() { node.open = true; },
+      close() { node.open = false; },
+    };
+    return node;
+  };
+  doc = makeEl('#document');
+  doc.createElement = (tag) => makeEl(tag);
+  doc.activeElement = null;
+  doc.innerHTML = '<div id="ask"><div id="ask-sheet" class="glass" hidden></div><div id="ask-warn" hidden></div><form id="ask-form" class="glass"><span id="ask-chips"></span><input id="ask-input"><span class="engine" id="ask-engine"></span><button id="ask-send" type="submit" disabled></button></form></div>';
+  const location = { href: 'http://127.0.0.1:4378/' };
+  const server = { token: 'test-token', cli: true, engine: 'omp', want: 'omp', version: 'omp 19.4.1-test', model, models, ollama, change: true };
+  const state = { container: 'root', view: { visible: [] }, answer: null, flow: null };
+  const ctx = {
+    document: doc, location, URL, AbortController, TextDecoder, fetch,
+    window: { FLOORPLAN_SERVER: server, location },
+    sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+    setTimeout: () => 0,
+    $: (sel) => doc.querySelector(sel),
+    G: { project: { name: 'Shop' }, recent: { items: [] } },
+    PLAN: false,
+    AGENT: { id: 'omp', name: 'OMP', app: 'Oh My Pi', cli: 'OMP', docs: 'https://omp.sh/docs/cli', signIn: 'Sign in to your OMP profile, then ask again.' },
+    Cap: (t) => t[0].toUpperCase() + t.slice(1),
+    Q: { exists: () => true, brief: (id) => ({ id, name: id }), show: (id) => ({ id }), find: () => [], path: () => [], overview: () => ({}) },
+    info: (id) => ({ id, name: id, path: id }),
+    colorOf: () => '#000', iconKey: () => 'file', icon: () => '', iconI: () => '', plural: (n, w) => `${n} ${w}${n === 1 ? '' : 's'}`,
+    state, parentOf: new Map(),
+    go: (c, opts) => { state.container = c; opts?.after?.(); },
+    fit() {}, select() {}, centerOn() {}, reveal() {}, flowStep() {}, closeSheet() {}, showBoard() {}, toast() {}, copy: async () => true,
+  };
+  const api = vm.runInNewContext(`${viewer.slice(escStart, escEnd)}\n${viewer.slice(askStart, askEnd)}\n;({ askState, detectEngine, safeDiagnosticUrl, showFailure, submitAsk })`, ctx);
+  return { ...api, doc, $: (sel) => doc.querySelector(sel), $$: (sel) => doc.querySelectorAll(sel) };
+}
+
+test('OMP settings control is one accessible searchable modal with Apply, Cancel, and Default', async () => {
+  const models = [
+    { provider: 'ollama', id: 'gemma4:26b', selector: 'ollama/gemma4:26b', name: 'Gemma 4 26B', thinking: ['low', 'high'] },
+    { provider: 'scope', id: 'model-b', selector: 'scope/model-b', name: 'Model B', thinking: ['medium'] },
+  ];
+  const ollama = {
+    endpoint: { source: 'OLLAMA_BASE_URL', value: 'https://ollama.example:11434/v1' },
+    contextLength: null,
+    apiKeySet: true,
+    defaultEndpoint: 'http://127.0.0.1:11434',
+    note: 'No env override means OMP may use explicit provider config.',
+  };
+  const v = ompViewer({ models, ollama });
+  await v.detectEngine();
+
+  const trigger = v.$('#ask-model');
+  const modal = v.$('#omp-settings');
+  const search = v.$('#omp-search');
+  assert.equal(trigger.tagName, 'BUTTON', 'settings trigger is a button rather than a select element');
+  assert.equal(trigger.getAttribute('aria-haspopup'), 'dialog');
+  assert.equal(trigger.getAttribute('aria-expanded'), 'false');
+  assert.equal(trigger.textContent, 'OMP default · Thinking: Default');
+  assert.equal(modal.tagName, 'DIALOG');
+  assert.equal(modal.open, false);
+
+  trigger.click();
+  assert.equal(modal.open, true);
+  assert.equal(trigger.getAttribute('aria-expanded'), 'true');
+  assert.equal(v.doc.activeElement, search);
+  assert.equal(search.getAttribute('aria-label'), 'Search models by name or ID');
+  assert.deepEqual(v.$$('[data-model]').map((b) => b.dataset.model), ['', 'ollama/gemma4:26b', 'scope/model-b']);
+  assert.deepEqual(v.$$('[data-thinking]').map((b) => b.textContent), ['Default']);
+
+  search.value = 'gemma';
+  search.dispatchEvent({ type: 'input' });
+  assert.deepEqual(v.$$('[data-model]').map((b) => b.dataset.model), ['', 'ollama/gemma4:26b']);
+  assert.equal(v.$('#omp-empty').hidden, true);
+
+  search.value = 'unlisted-model';
+  search.dispatchEvent({ type: 'input' });
+  assert.deepEqual(v.$$('[data-model]').map((b) => b.dataset.model), ['']);
+  assert.equal(v.$('#omp-empty').hidden, false);
+
+  search.value = '';
+  search.dispatchEvent({ type: 'input' });
+  v.$('[data-model="ollama/gemma4:26b"]').click();
+  assert.equal(v.$('[data-model="ollama/gemma4:26b"]').getAttribute('aria-selected'), 'true');
+  assert.deepEqual(v.$$('[data-thinking]').map((b) => b.textContent), ['Default', 'low', 'high']);
+  v.$('[data-thinking="high"]').click();
+  assert.equal(v.$('[data-thinking="high"]').getAttribute('aria-pressed'), 'true');
+
+  v.$('[data-cancel]').click();
+  assert.equal(modal.open, false);
+  assert.equal(trigger.getAttribute('aria-expanded'), 'false');
+  assert.equal(trigger.textContent, 'OMP default · Thinking: Default');
+  assert.equal(v.askState.model, '');
+  assert.equal(v.askState.thinking, '');
+
+  trigger.click();
+  assert.equal(v.$('[data-model=""]').getAttribute('aria-selected'), 'true');
+  assert.equal(v.$('[data-thinking=""]').getAttribute('aria-pressed'), 'true');
+  v.$('[data-model="ollama/gemma4:26b"]').click();
+  v.$('[data-thinking="high"]').click();
+  v.$('[data-apply]').click();
+  assert.equal(modal.open, false);
+  assert.equal(trigger.textContent, 'Gemma 4 26B · Thinking: high');
+  assert.equal(v.askState.model, 'ollama/gemma4:26b');
+  assert.equal(v.askState.thinking, 'high');
+
+  trigger.click();
+  v.$('[data-model="scope/model-b"]').click();
+  assert.deepEqual(v.$$('[data-thinking]').map((b) => b.textContent), ['Default', 'medium']);
+  assert.equal(v.$('[data-thinking=""]').getAttribute('aria-pressed'), 'true', 'unsupported Thinking variant resets to Default');
+  v.$('[data-apply]').click();
+  assert.equal(trigger.textContent, 'Model B · Thinking: Default');
+  assert.equal(v.askState.model, 'scope/model-b');
+  assert.equal(v.askState.thinking, '');
+
+  for (const bare of ['inline', 'eval', 'wasm-eval', 'data', 'blob', 'about', 'filesystem']) {
+    assert.equal(v.safeDiagnosticUrl(bare), bare, `bare CSP token "${bare}" stays an opaque identifier`);
+  }
+  assert.equal(v.safeDiagnosticUrl(''), 'Not reported');
+  assert.equal(v.safeDiagnosticUrl('data:text/plain;base64,SGVsbG8='), 'data:[resource omitted]');
+  assert.equal(v.safeDiagnosticUrl('blob:http://127.0.0.1:4378/550e8400'), 'blob:[resource omitted]');
+  assert.equal(v.safeDiagnosticUrl('https://user:topsecret@ollama.example:11434/v1/chat?token=private#frag'), 'https://ollama.example:11434/v1/chat');
+  assert.equal(v.safeDiagnosticUrl('http://user:topsecret@:bad/v1/chat?token=private#frag'), 'http://:bad/v1/chat');
+  assert.equal(v.safeDiagnosticUrl('user:topsecret@:bad/v1/chat?token=private#frag'), ':bad/v1/chat');
+
+  v.showFailure('Why did Ollama fail?', 'cli_error', 'Connection refused', '', {
+    ollama: { model: 'ollama/gemma4:26b', thinking: '', version: 'omp 19.4.1-test', environment: ollama },
+    csp: [{
+      effectiveDirective: 'connect-src',
+      violatedDirective: "default-src 'none'",
+      blockedURI: 'data',
+      sourceURL: 'https://user:topsecret@ollama.example:11434/v1/client.js?key=private#frag',
+      lineNumber: 27,
+      columnNumber: 9,
+    }],
+  });
+  assert.equal(v.$('#ask-sheet').querySelector('summary')?.textContent, 'Ollama settings');
+  const rows = Object.fromEntries(v.$$('dt').map((dt, i) => [dt.textContent, v.$$('dd')[i]?.textContent]));
+  assert.deepEqual(rows, {
+    'Model selector': 'ollama/gemma4:26b',
+    Thinking: 'Not set',
+    'OMP version': 'omp 19.4.1-test',
+    'Endpoint override': 'OLLAMA_BASE_URL: https://ollama.example:11434/v1',
+    'Implicit OMP default (not effective config)': 'http://127.0.0.1:11434',
+    'Context length': 'Not set',
+    OLLAMA_API_KEY: 'Set (value hidden)',
+    Error: 'Connection refused',
+    'CSP effective directive': 'connect-src',
+    'CSP violated directive': "default-src 'none'",
+    'CSP blocked URI': 'data',
+    'CSP source URL': 'https://ollama.example:11434/v1/client.js',
+    'CSP line / column': '27 / 9',
+  });
+  assert.doesNotMatch(v.$('#ask-sheet').textContent, /topsecret|private|frag|127\.0\.0\.1:4378\/data/);
 });
-test('OMP model settings stay editable after a failed Ask and after success', () => {
-  const viewer = fs.readFileSync(path.join(REPO, 'skills', 'floorplan', 'assets', 'viewer.html'), 'utf8');
-  assert.match(viewer, /if \(mode === 'ask'\) \{ body\.model = askState\.model \|\| ''; body\.thinking = askState\.thinking \|\| ''; \}/);
-  assert.doesNotMatch(viewer, /askState\.lockModel/);
-  assert.doesNotMatch(viewer, /Model and Thinking choices are fixed for this conversation/);
-  assert.doesNotMatch(viewer, /locked \? 'disabled'/);
+
+test('OMP model settings stay editable after a failed Ask and after success', async () => {
+  const models = [
+    { provider: 'ollama', id: 'gemma4:26b', selector: 'ollama/gemma4:26b', name: 'Gemma 4 26B', thinking: ['low', 'high'] },
+    { provider: 'scope', id: 'model-a', selector: 'scope/model-a', name: 'Model A', thinking: ['low', 'high'] },
+    { provider: 'scope', id: 'model-b', selector: 'scope/model-b', name: 'Model B', thinking: ['medium'] },
+  ];
+  const ollama = {
+    endpoint: { source: 'OLLAMA_BASE_URL', value: 'https://ollama.example:11434/v1' },
+    contextLength: '32768',
+    apiKeySet: true,
+    defaultEndpoint: 'http://127.0.0.1:11434',
+    note: 'No env override means OMP may use explicit provider config.',
+  };
+  const requests = [];
+  const sseResponse = (events) => {
+    const payload = new TextEncoder().encode(events.map((e) => `event: ${e.event}\ndata: ${JSON.stringify(e.data)}\n\n`).join(''));
+    let read = false;
+    return {
+      ok: true,
+      status: 200,
+      body: { getReader: () => ({ read: async () => (read ? { done: true } : (read = true, { done: false, value: payload })) }) },
+    };
+  };
+  let v;
+  v = ompViewer({
+    models,
+    ollama,
+    fetch: async (url, opts) => {
+      const body = JSON.parse(opts.body);
+      requests.push(body);
+      if (requests.length === 1) {
+        v.doc.dispatchEvent({
+          type: 'securitypolicyviolation',
+          effectiveDirective: 'connect-src',
+          violatedDirective: "default-src 'none'",
+          blockedURI: 'wasm-eval',
+          sourceFile: 'https://user:secret@ollama.example:11434/v1/runtime.js?token=hide#part',
+          lineNumber: 12,
+          columnNumber: 4,
+        });
+        throw new TypeError('Failed to fetch');
+      }
+      return sseResponse([{
+        event: 'answer',
+        data: { title: `Title ${requests.length}`, answer: `Answered ${body.question}`, session: 'omp-session-1', items: [] },
+      }]);
+    },
+  });
+  await v.detectEngine();
+
+  const choose = (selector, thinking) => {
+    v.$('#ask-model').click();
+    v.$(`[data-model="${selector}"]`).click();
+    v.$(`[data-thinking="${thinking}"]`).click();
+    v.$('[data-apply]').click();
+  };
+
+  choose('ollama/gemma4:26b', 'high');
+  v.$('#ask-input').value = 'Why did Ollama fail?';
+  await v.submitAsk();
+  assert.equal(requests.length, 1);
+  assert.deepEqual(requests[0], { question: 'Why did Ollama fail?', mode: 'ask', session: null, model: 'ollama/gemma4:26b', thinking: 'high' });
+  const diag = Object.fromEntries(v.$$('dt').map((dt, i) => [dt.textContent, v.$$('dd')[i]?.textContent]));
+  assert.equal(diag['Model selector'], 'ollama/gemma4:26b');
+  assert.equal(diag['Thinking'], 'high');
+  assert.equal(diag['Endpoint override'], 'OLLAMA_BASE_URL: https://ollama.example:11434/v1');
+  assert.equal(diag['CSP blocked URI'], 'wasm-eval');
+  assert.equal(diag['CSP source URL'], 'https://ollama.example:11434/v1/runtime.js');
+  assert.doesNotMatch(v.$('#ask-sheet').textContent, /secret|hide|part/);
+
+  assert.equal(v.$('#ask-model').disabled, false, 'model settings trigger stays enabled after a failed Ask');
+  choose('scope/model-a', 'low');
+  assert.equal(v.$('#ask-model').textContent, 'Model A · Thinking: low');
+  v.$('#ask-input').value = 'How do refunds work?';
+  await v.submitAsk();
+  assert.equal(requests.length, 2);
+  assert.deepEqual(requests[1], { question: 'How do refunds work?', mode: 'ask', session: null, model: 'scope/model-a', thinking: 'low' });
+  assert.equal(v.askState.session, 'omp-session-1');
+
+  assert.equal(v.$('#ask-model').disabled, false, 'model settings trigger stays enabled after a successful Ask');
+  choose('scope/model-b', 'medium');
+  assert.equal(v.$('#ask-model').textContent, 'Model B · Thinking: medium');
+  v.$('#ask-input').value = 'Who can ask for one?';
+  await v.submitAsk();
+  assert.equal(requests.length, 3);
+  assert.deepEqual(requests[2], { question: 'Who can ask for one?', mode: 'ask', session: 'omp-session-1', model: 'scope/model-b', thinking: 'medium' });
 });
 
 
@@ -252,6 +584,7 @@ test('failed Ollama Ask exposes redacted diagnostics without endpoint credential
     FLOORPLAN_CLAUDE: path.join(root, 'no-such-cli'),
     FLOORPLAN_CODEX: path.join(root, 'no-such-cli'),
     FLOORPLAN_OMP: path.join(FAKE, 'fake-omp.mjs'),
+    FLOORPLAN_MODEL: 'ollama/gemma4:26b',
     OLLAMA_BASE_URL: 'https://user:topsecret@ollama.example:11434/v1?token=private#fragment',
     OLLAMA_HOST: 'http://ignored.example',
     OLLAMA_CONTEXT_LENGTH: '32768',
@@ -269,7 +602,10 @@ test('failed Ollama Ask exposes redacted diagnostics without endpoint credential
   assert.equal(failure.ollama.thinking, 'high');
   assert.equal(failure.ollama.version, 'omp 19.4.1-test');
   assert.deepEqual(failure.ollama.environment, s.page.ollama);
-  assert.doesNotMatch(JSON.stringify({ page: s.page, failure }), /topsecret|private|fragment|never-display-this|user:/);
+  const [flagFailure] = pick(await ask(s, 'SIGNED-OUT question'), 'failure');
+  assert.equal(flagFailure.ollama?.model, 'ollama/gemma4:26b');
+  assert.deepEqual(flagFailure.ollama?.environment, s.page.ollama);
+  assert.doesNotMatch(JSON.stringify({ page: s.page, failure, flagFailure }), /topsecret|private|fragment|never-display-this|user:/);
 });
 
 test('Ollama diagnostics identify no env override and ignore invalid context length', async () => {

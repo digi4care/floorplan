@@ -432,14 +432,15 @@ function codexRun(body, mode) {
 // OMP print mode emits one JSON object per line, not one JSON document. The last assistant message is the
 // answer; turn_end can contain only a preamble, so prefer the terminal agent_end's final assistant message.
 const ompText = (message) => (message?.content || []).filter((c) => c?.type === 'text').map((c) => c.text).join('');
+const ompSelection = (body, prior = ompConvos.get(body.session)) => ({
+  model: body.model !== undefined ? String(body.model || '') : prior?.model || (ompModels.some((item) => item.selector === model) ? model : ''),
+  thinking: body.thinking !== undefined ? String(body.thinking || '') : prior?.thinking || '',
+});
 function ompRun(body, mode) {
   const prior = ompConvos.get(body.session);
   const session = prior ? body.session : crypto.randomBytes(8).toString('hex');
   const turns = prior?.turns || [];
-  const selection = {
-    model: body.model !== undefined ? body.model : prior?.model || (ompModels.some((item) => item.selector === model) ? model : ''),
-    thinking: body.thinking !== undefined ? body.thinking : prior?.thinking || '',
-  };
+  const selection = ompSelection(body, prior);
   const question = String(body.question || '').slice(0, 4000);
   const earlier = turns.length ? `\n\nEarlier in this conversation:\n${turns.map((t) => `Q: ${t.q}\nA: ${t.a}`).join('\n\n')}` : '';
   const args = [...cli.args, '-p', '--mode=json', '--no-session', '--cwd', root,
@@ -520,9 +521,7 @@ function ask(req, res, body) {
   const send = (event, data) => { if (!res.writableEnded) res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`); };
   if (!cli) { send('failure', { code: 'cli_missing', message: `${ENGINES[want].name} not found.` }); return res.end(); }
   if (engine === 'omp' && body.mode !== 'change') {
-    const prior = ompConvos.get(body.session);
-    const selectedModel = body.model !== undefined ? (body.model || '') : prior?.model || '';
-    const selectedThinking = body.thinking !== undefined ? (body.thinking || '') : prior?.thinking || '';
+    const { model: selectedModel, thinking: selectedThinking } = ompSelection(body);
     const isOllama = selectedModel.startsWith('ollama/');
     const entry = selectedModel ? ompModels.find((item) => item.selector === selectedModel) : null;
     const ollamaDiagnostic = isOllama ? { model: selectedModel, thinking: selectedThinking, version, environment: ollamaEnvironment } : null;

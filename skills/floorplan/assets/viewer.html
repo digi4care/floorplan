@@ -2220,8 +2220,8 @@ function showFailure(question, code, message, partial, diagnostics) {
     for (const violation of diagnostics.csp || []) {
       add('CSP effective directive', violation.effectiveDirective);
       add('CSP violated directive', violation.violatedDirective);
-      add('CSP blocked URI', violation.blockedURI);
-      add('CSP source URL', violation.sourceURL);
+      add('CSP blocked URI', safeDiagnosticUrl(violation.blockedURI));
+      add('CSP source URL', safeDiagnosticUrl(violation.sourceURL ?? violation.sourceFile));
       add('CSP line / column', `${violation.lineNumber || 0} / ${violation.columnNumber || 0}`);
     }
     details.append(list);
@@ -2303,13 +2303,15 @@ function showChangeResult() {
 }
 
 function safeDiagnosticUrl(raw) {
-  const value = String(raw || '');
-  if (!value || value === 'inline' || value === 'eval') return value || 'Not reported';
+  const value = String(raw || '').trim();
+  if (!value || value === 'Not reported') return 'Not reported';
+  if (/^[a-z][a-z0-9+-]*$/i.test(value)) return value;
   try {
-    const url = new URL(value, location.href);
+    if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(value) && /^[^/?#]*@/.test(value)) throw new Error('userinfo');
+    const url = new URL(value, value.startsWith('/') ? location.href : undefined);
     if (!['http:', 'https:'].includes(url.protocol)) return `${url.protocol}[resource omitted]`;
     return `${url.origin}${url.pathname}`;
-  } catch { return value.split(/[?#]/, 1)[0]; }
+  } catch { return value.split(/[?#]/, 1)[0].replace(/^((?:[a-z][a-z0-9+.-]*:)?\/\/)?[^/]*@/i, '$1').replace(/[^/\s]+@/g, ''); }
 }
 async function askViaCli(question, progress, mode = 'ask') {
   const body = { question, mode, session: mode === 'ask' ? askState.session : undefined };
@@ -2399,7 +2401,9 @@ async function submitAsk() {
   const lines = ['Thinking…'];
   const progress = (t) => { lines.push(t); showProgress(shown, lines.slice(-6)); };
   showProgress(shown, lines);
-  const isOllama = askState.engine === 'cli' && (askState.model || window.FLOORPLAN_SERVER?.model || '').startsWith('ollama/');
+  const S = window.FLOORPLAN_SERVER;
+  const activeModel = askState.model || S?.model || '';
+  const isOllama = askState.engine === 'cli' && activeModel.startsWith('ollama/');
   const csp = [];
   const onPolicyViolation = (event) => {
     if (csp.length < 10) csp.push({
@@ -2411,15 +2415,16 @@ async function submitAsk() {
       columnNumber: Number(event.columnNumber) || 0,
     });
   };
-  if (isOllama) document.addEventListener('securitypolicyviolation', onPolicyViolation);
+  document.addEventListener('securitypolicyviolation', onPolicyViolation);
   try {
     const raw = askState.engine === 'cli' ? await askViaCli(question, progress) : await askViaApp(question, progress);
     showAnswer(raw, shown);
   } catch (e) {
+    const ollama = e?.ollama || (isOllama ? { model: activeModel, thinking: askState.thinking || '', version: S?.version, environment: S?.ollama } : null);
     if (e?.name === 'AbortError') showFailure(shown, 'cancelled');
-    else showFailure(shown, e?.code || 'upstream_error', e?.message || String(e), e?.text && e.code !== 'invalid_json' ? e.text : '', e?.ollama ? { ollama: e.ollama, csp } : null);
+    else showFailure(shown, e?.code || 'upstream_error', e?.message || String(e), e?.text && e.code !== 'invalid_json' ? e.text : '', ollama ? { ollama, csp } : null);
   } finally {
-    if (isOllama) document.removeEventListener('securitypolicyviolation', onPolicyViolation);
+    document.removeEventListener('securitypolicyviolation', onPolicyViolation);
     setBusy(false);
   }
 }
